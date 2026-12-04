@@ -5,8 +5,9 @@ NOT a medical device. For educational use only.
 
 How it works:
   1. The patient describes their problem in their own words.
-  2. extract_facts() turns that text into logical facts (propositions).
-     (A simple keyword version is used here. Swap in an LLM later - see llm_extract().)
+  2. A local LLM (Ollama) and a keyword matcher turn that text into logical facts.
+     If they disagree about a fact, it is left unknown and the patient is asked.
+     If Ollama isn't running, the keyword matcher is used on its own.
   3. FORWARD CHAINING runs on those facts to spot obvious emergencies straight away.
   4. BACKWARD CHAINING starts from the goal ("emergency?", then "urgent?") and asks
      the patient only the questions it still needs answered.
@@ -19,7 +20,10 @@ Run it:            python triage_agent.py
 Run the tests:     python triage_agent.py --test
 """
 
+import json
+import os
 import sys
+import urllib.request
 
 
 # ---------------------------------------------------------------------------
@@ -130,20 +134,93 @@ def extract_facts(text):
     return facts
 
 
+# ---------------------------------------------------------------------------
+# 3b. LLM FACT EXTRACTION via Ollama (local model: free, no API key, data stays on your machine)
+#     Settings match ollama_check.ipynb. Change them with environment variables if needed:
+#       OLLAMA_URL=http://localhost:11434   OLLAMA_MODEL=llama3.2:1b
+# ---------------------------------------------------------------------------
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL")      # None -> use the first installed model
+
+# The LLM must answer EVERY fact with one of these three words. Forcing "not_mentioned"
+# stops small models from filling in "no" for things the patient never said.
+LLM_ANSWERS = {"yes": True, "no": False, "not_mentioned": None}
+
+
+def ollama_request(path, payload=None, timeout=120):
+    data = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request(OLLAMA_URL + path, data=data,
+                                     headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read())
+
+
+def pick_model():
+    if OLLAMA_MODEL:
+        return OLLAMA_MODEL
+    models = [m["name"] for m in ollama_request("/api/tags", timeout=5).get("models", [])]
+    if not models:
+        raise RuntimeError("No Ollama models installed. Run: ollama pull llama3.2:1b")
+    return models[0]
+
+
 def llm_extract(text):
     """
-    Where the LLM plugs in. The LLM must ONLY use the fixed fact names, and
-    must say "unknown" (null) rather than guess. Example prompt below - send it to
-    the LLM of your choice, then parse the JSON it returns with json.loads().
+    Ask a local LLM (Ollama) to turn the patient's words into facts.
+    The LLM may ONLY use the fixed fact names below - it cannot invent new facts,
+    and it never decides the triage level (the logic engine does that).
     """
-    prompt = (
-        "You are extracting symptoms for a triage system. Read the patient's message and "
-        "return ONLY a JSON object. Allowed keys: " + ", ".join(QUESTIONS) + ". "
-        "Use true if the patient clearly says they have it, false if they clearly say they don't, "
-        "and leave the key out if they don't mention it. Do not guess.\n\n"
-        "Patient message: " + text
+    definitions = "\n".join(f"- {fact}: {question}" for fact, question in QUESTIONS.items())
+    system_prompt = (
+        "You extract symptoms for a medical triage system. For each fact below, answer "
+        "'yes' if the patient clearly says it applies, 'no' if they clearly say it does not, "
+        "and 'not_mentioned' otherwise. Never guess. Return only JSON.\n\nFacts:\n" + definitions
     )
-    raise NotImplementedError("Send this prompt to an LLM and return json.loads(reply):\n" + prompt)
+    # JSON schema: Ollama forces the reply to match it (every fact, one of three answers)
+    schema = {
+        "type": "object",
+        "properties": {fact: {"type": "string", "enum": list(LLM_ANSWERS)} for fact in QUESTIONS},
+        "required": list(QUESTIONS),
+    }
+    reply = ollama_request("/api/chat", {
+        "model": pick_model(),
+        "messages": [{"role": "system", "content": system_prompt},
+                     {"role": "user", "content": text}],
+        "format": schema,
+        "stream": False,
+        "options": {"temperature": 0},          # as repeatable as possible
+    })
+    raw = json.loads(reply["message"]["content"])
+
+    # Validate: keep only known facts with a valid answer; drop anything else
+    facts = {}
+    for fact, answer in raw.items():
+        if fact in QUESTIONS and answer in LLM_ANSWERS and LLM_ANSWERS[answer] is not None:
+            facts[fact] = LLM_ANSWERS[answer]
+    return facts
+
+
+def merge_facts(llm_facts, keyword_facts):
+    """
+    Combine both extractors. If they agree, keep the value. If only one found a fact,
+    keep it. If they DISAGREE, leave the fact unknown so the agent asks the patient.
+    """
+    merged = {}
+    for fact in set(llm_facts) | set(keyword_facts):
+        if fact in llm_facts and fact in keyword_facts and llm_facts[fact] != keyword_facts[fact]:
+            continue                            # conflict -> unknown -> will be asked
+        merged[fact] = llm_facts.get(fact, keyword_facts.get(fact))
+    return merged
+
+
+def hybrid_extract(text):
+    """LLM + keywords together; falls back to keywords alone if Ollama isn't available.
+    Returns (facts, method) where method says which extractor was used."""
+    keyword_facts = extract_facts(text)
+    try:
+        return merge_facts(llm_extract(text), keyword_facts), "LLM (Ollama) + keywords"
+    except Exception as error:
+        return keyword_facts, f"keywords only (LLM unavailable: {error})"
 
 
 # ---------------------------------------------------------------------------
@@ -273,7 +350,8 @@ def main():
     print("=" * 70)
 
     text = input("\nPlease describe your breathing problem in your own words:\n> ")
-    facts = extract_facts(text)
+    facts, method = hybrid_extract(text)
+    print(f"\n(Facts extracted using: {method})")
 
     if facts:
         print("\nI understood:")

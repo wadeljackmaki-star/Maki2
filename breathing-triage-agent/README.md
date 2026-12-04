@@ -1,22 +1,32 @@
 # Breathing Problems Triage Agent
 
-Coursework prototype of a hybrid medical triage agent. **Not a medical device and not medical advice.**
+Coursework prototype of a hybrid (LLM + logic) medical triage agent. **Not a medical device and not medical advice.**
 
-- A patient describes their breathing problem in their own words.
-- The text is turned into logical facts (keyword extractor for now; `llm_extract()` is where an LLM plugs in).
-- **Forward chaining** spots obvious emergencies straight away.
-- **Backward chaining** works back from the goals "emergency?" and "urgent?" and asks only the questions it still needs.
-- The result (EMERGENCY / URGENT / ROUTINE) is printed with the chain of rules that produced it.
+## How it works
 
-Facts are three-valued (yes / no / not sure). An unanswered red flag is never treated as "no": if an emergency can't be ruled out, the system escalates.
+- **Neural part:** a local LLM (Ollama) reads the patient's own words and turns them into facts from a fixed list. A keyword matcher runs alongside it. If the two disagree about a fact, it is left unknown and the patient is asked. If Ollama isn't running, the keyword matcher is used on its own.
+- **Symbolic part:** a rule base with **forward chaining** (spots obvious emergencies) and **backward chaining** (works back from "emergency?" and "urgent?" and asks only the questions it still needs). Only this part decides the triage level.
+- Facts are three-valued (yes / no / not sure). An unanswered red flag is never treated as "no": if an emergency can't be ruled out, the system escalates.
+- The result (EMERGENCY / URGENT / ROUTINE) comes with the chain of rules that produced it.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `triage_agent.py` | Rule base, LLM + keyword extraction, forward/backward chaining |
+| `coordinator_agent.py` | Coordinator-Delegator-Worker version, with a safety gate and an audit log |
+| `test_llm_extraction.py` | Tests the Ollama code using a fake local server (no Ollama needed) |
 
 ## Run
 
 ```
-python triage_agent.py          # interactive
-python triage_agent.py --test   # run the test scenarios
+ollama pull llama3.2:1b              # once, any model works
+python coordinator_agent.py          # interactive
+python coordinator_agent.py --test   # test scenarios (keywords only, repeatable)
+python test_llm_extraction.py        # LLM extraction tests
 ```
 
-Only the Python standard library is needed.
+Only the Python standard library is needed. Settings match `ollama_check.ipynb`; change them with
+the `OLLAMA_URL` and `OLLAMA_MODEL` environment variables.
 
 The rules are illustrative and need checking against NHS guidance and the BTS/SIGN asthma guideline.
