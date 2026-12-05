@@ -21,11 +21,16 @@ All of these are plain Python classes, not separate LLM agents:
   - deterministic: same input -> same output, every time (important in healthcare)
 Only the ExtractionWorker would use an LLM, so the LLM can never decide the priority.
 
+Security (see security.py): input is limited and cleaned, the LLM can't skip a red-flag
+question on its own, and the audit log is hash-chained so changes to it are detected.
+
 Run it:          python coordinator_agent.py
 Run the tests:   python coordinator_agent.py --test
+Check the log:   python coordinator_agent.py --verify-log
 """
 
 import sys
+from security import AuditLog, clean_input
 from triage_agent import (
     QUESTIONS, ADVICE, TEST_CASES,
     extract_facts, hybrid_extract, forward_chain, prove, ask_patient, ask_from,
@@ -44,6 +49,7 @@ class ExtractionWorker:
         self.use_llm = use_llm
 
     def run(self, text):
+        text, _ = clean_input(text)             # security: length limit, no control characters
         if self.use_llm:
             return hybrid_extract(text)
         return extract_facts(text), "keywords only"
@@ -102,20 +108,25 @@ class SafetyError(Exception):
 
 
 class Delegator:
-    def __init__(self, ask_function, use_llm=True, confirm_function=None):
+    def __init__(self, ask_function, use_llm=True, confirm_function=None, audit_path=None):
         self.extractor = ExtractionWorker(use_llm)
         self.confirm_function = confirm_function
         self.questioner = QuestioningWorker(ask_function)
         self.inference = InferenceWorker()
         self.explainer = ExplanationWorker()
         self.adviser = AdviceWorker()
-        self.audit_log = []
+        self.audit_log = []                     # readable lines, for printing
+        self.audit = AuditLog(audit_path)       # hash-chained copy, saved to a file if a path is given
 
     def log(self, worker, task, result):
         self.audit_log.append(f"{len(self.audit_log) + 1:>2}. {worker:<18} {task:<28} -> {result}")
+        self.audit.add(worker, task, result)
 
     def delegate(self, task, facts=None, **kwargs):
         if task == "extract":
+            _, warnings = clean_input(kwargs["text"])
+            if warnings:
+                self.log("Delegator", "clean input", ", ".join(warnings))
             result, method = self.extractor.run(kwargs["text"])
             self.log(self.extractor.name, f"extract [{method}]", result)
             # the patient checks what was understood; if they say it's wrong, start from nothing
@@ -162,8 +173,8 @@ class Delegator:
 # COORDINATOR - owns the goal and decides what happens next
 # ---------------------------------------------------------------------------
 class Coordinator:
-    def __init__(self, ask_function, use_llm=True, confirm_function=None):
-        self.delegator = Delegator(ask_function, use_llm, confirm_function)
+    def __init__(self, ask_function, use_llm=True, confirm_function=None, audit_path=None):
+        self.delegator = Delegator(ask_function, use_llm, confirm_function, audit_path)
 
     def run(self, text):
         d = self.delegator
@@ -214,11 +225,15 @@ def confirm_with_patient(facts):
     return input("Is that right? (yes / no): ").strip().lower() in ("y", "yes")
 
 
+AUDIT_PATH = "triage_audit_log.jsonl"
+
+
 def main():
     print("Breathing Problems Triage Assistant  (coursework prototype - NOT medical advice)")
     print("If you think your life is in danger, call 999 now.\n")
     text = input("Describe your breathing problem in your own words:\n> ")
-    coordinator = Coordinator(ask_patient, use_llm=True, confirm_function=confirm_with_patient)
+    coordinator = Coordinator(ask_patient, use_llm=True, confirm_function=confirm_with_patient,
+                              audit_path=AUDIT_PATH)
     level, advice, explanation = coordinator.run(text)
 
     print(f"\nTRIAGE RESULT: {level}\nADVICE: {advice}\n\nWhy:")
@@ -227,6 +242,7 @@ def main():
     print("\nAudit log (which component did what):")
     for entry in coordinator.delegator.audit_log:
         print("  " + entry)
+    print(f"\n(Audit log saved to {AUDIT_PATH}. Check it with: python coordinator_agent.py --verify-log)")
 
 
 def run_tests():
@@ -257,5 +273,7 @@ def run_tests():
 if __name__ == "__main__":
     if "--test" in sys.argv:
         run_tests()
+    elif "--verify-log" in sys.argv:
+        print(AuditLog.verify(AUDIT_PATH)[1])
     else:
         main()
