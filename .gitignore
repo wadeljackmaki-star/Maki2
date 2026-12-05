@@ -1,0 +1,4 @@
+# audit logs contain patient facts - keep them out of git
+*audit_log.jsonl
+__pycache__/
+.ipynb_checkpoints/
